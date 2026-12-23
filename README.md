@@ -1,152 +1,48 @@
-# Homework 5: Reliable Communication
+# Reliable-Connection
 
-In this homework, you will implement reliable communication over an unreliable
-link, just like TCP.
+A TCP-like reliable file transfer protocol built from scratch over a deliberately unreliable, bandwidth-constrained simulated link (arbitrary loss, delay, and a window limited to two in-flight packets at a time).
 
-You will be provided with code that simulates an unreliable link between sender
-and receiver.  This link has a very constrained buffer (only two packets can
-be 'in flight' at a time), and can have arbitrary delay and loss rates.  Your
-job will be to create and implement a protocol over this connection that
-correctly transfers data, in a reasonable amount of time.
+## Overview
 
+`hw5.py` implements `send()` and `recv()` — the only two functions in the project — which together form a sliding-window, ACK-based protocol that reliably and efficiently transfers arbitrary file data over a raw socket that can silently drop, delay, or constrain packets.
 
-### Writing Your Solution
+The rest of the repo (`server.py`, `sender.py`, `receiver.py`, `tester.py`) simulates the lossy link and drives `send`/`recv` against it so the protocol can be tested under controlled loss rates and latency.
 
-This repo contains several tools that will help you simulate and test your
-solution.  **You should not make changes to any file other than `hw5.py`.**
-All other files contain code used to either simulate the unreliable connection,
-or code to help you test your your solution.
+## Protocol design (`hw5.py`)
 
-Your solution / `hw5.py` file will be tested against stock versions of all the
-other files in the repo, so any changes you make will not be present at
-grading time.
+Every packet starts with a 5-byte header (`!BI`: 1-byte type, 4-byte sequence number), followed by up to `MAX_PACKET`-sized payload chunks. Four packet types are used: `DATA`, `ACK`, `FIN`, `FINACK`.
 
-Your solution must be contained in the `send` and `recv` functions in `hw5.py`.
-You should not change the signatures of these functions, only their bodies.
-These functions will be called by the grading script, with parameters
-controlled by the grading script.  Your solution must be general, and should
-work for any file.
+**Sending:**
+- The file is split into fixed-size chunks, each assigned a sequence number.
+- A sliding window of size 2 (matching the link's buffer constraint) keeps at most two unacknowledged packets in flight at once.
+- The retransmission timeout (RTO) is computed adaptively using the standard **EWMA RTT estimation** (`estimated RTT + 4 × deviation`), updated from ACK round-trip samples — but only from packets that weren't retransmitted, to avoid Karn's algorithm ambiguity. RTO backs off (×1.5, capped) on repeated timeouts and is bounded between a minimum and maximum value.
+- Unacknowledged packets are retransmitted individually once their timeout expires, not the whole window, to avoid wasting bandwidth.
+- Once all chunks are acknowledged, the sender initiates teardown with a `FIN`/`FINACK` handshake, retried up to 8 times in case the final handshake packets themselves are lost.
 
-Your task is to modify the bodies of these functions so that they communicate
-using a protocol that ensures that the data sent by the `send` function
-can be reliably and quickly reconstructed by the `recv` function.  You should
-do so through a combination of setting timeouts on socket reads (e.x.
-`socket.timeout(float)`) and developing a system through which each side can
-acknowledge if / when they receive a packet.
+**Receiving:**
+- Incoming `DATA` packets are ACKed individually by sequence number.
+- Out-of-order packets are buffered (keyed by sequence number) and only written to the output file once all preceding sequence numbers have arrived, preserving correct byte order despite reordering or loss.
+- On receiving `FIN`, the receiver replies with `FINACK` and lingers briefly to catch and re-acknowledge a retransmitted `FIN` (in case its own `FINACK` was lost) before closing.
 
-Remember that the connection is bandwidth constrained.  No more than two
-packets can be "on the wire" at a time. If you send a third packet while
-there are already two packets traveling to their destination (in either
-direction), the third packet will be dropped, so it is important that you get
-your timeouts and your acknowledgments right.
+This mirrors real TCP mechanics: cumulative ACKs, adaptive RTO via EWMA, selective retransmission, and a FIN/FINACK closing handshake.
 
+## Files
 
-### Testing Your Solution
+- `hw5.py` — **the actual solution**: the `send`/`recv` protocol implementation described above
+- `server.py` — simulates the lossy/delayed/bandwidth-constrained link between sender and receiver (configurable loss rate, delay, buffer size)
+- `sender.py` / `receiver.py` — thin wrappers that connect to the simulated link and invoke `send`/`recv`
+- `tester.py` — test harness: spins up the server + sender + receiver, transfers a file under specified conditions, and reports success/throughput
+- `test_data.txt` — sample file used for testing transfers
 
-You can use the provided `tester.py` script when testing your solution.  This
-script uses the `receiver.py`, `sender.py`, and `server.py` scripts to
-simulate an unreliable connection, and to test your solution.
+## Running it
 
-The `tester.py` script contains many parameters you can use to test your
-solution under different conditions, and to receive different amounts
-of debugging information to better understand the network.  These
-parameters and options can be viewed by calling `tester.py --help`, and are
-also reproduced below.
+Transfer `test_data.txt` with 20% packet loss and 100ms latency:
+```bash
+python3 tester.py --file test_data.txt --loss 0.2 --delay 0.1
+```
 
+Useful flags: `-r/--receive <path>` to inspect the received output, `-v/--verbose` for detailed packet-level logging, `-s/--summary` for a one-line pass/fail result. Run `python3 tester.py --help` for the full list.
 
-    usage: tester.py [-h] [-p PORT] [-l LOSS] [-d DELAY] [-b BUFFER] -f FILE
-                    [-r RECEIVE] [-s] [-v]
+## Context
 
-    Utility script for testing HW5 solutions under user set conditions.
-
-    optional arguments:
-    -h, --help            show this help message and exit
-    -p PORT, --port PORT  The port to simulate the lossy wire on (defaults to
-                            9999).
-    -l LOSS, --loss LOSS  The percentage of packets to drop.
-    -d DELAY, --delay DELAY
-                            The number of seconds, as a float, to wait before
-                            forwarding a packet on.
-    -b BUFFER, --buffer BUFFER
-                            The size of the buffer to simulate.
-    -f FILE, --file FILE  The file to send over the wire.
-    -r RECEIVE, --receive RECEIVE
-                            The path to write the received file to. If not
-                            provided, the results will be written to a temp file.
-    -s, --summary         Print a one line summary of whether the transaction
-                            was successful, instead of a more verbose description
-                            of the result.
-    -v, --verbose         Enable extra verbose mode.
-
-
-For example, to see how your solution performs when transmitting a text file,
-with a 20% loss rate, and with a latency of 100ms, you could use the following:
-`python3 tester.py --file test_data.txt --loss 0.2 --delay 0.1`. Make sure to
-run this program multiple times in order to confirm correctness of your code.
-
-
-### Hints and Suggestions
-
- * A key part of this homework is determining how long to wait before resending
-   a packet.  You should estimate this timeout value using the EWMA technique
-   for estimating the RTT, and use this in determining your timeout. With
-   correctly tuned timeouts, lower RTT will result in higher throughput.
-
-   A good way of determining the timeout to use is the "estimated RTT +
-   (deviation  of RTT * 4)".  You should check with your book for more details.
-
- * Use the included `--verbose` option to include very detailed information
-   about what your code is sending over the network, and how the network
-   is handling that data.
-
- * Use the included `--receive` option to see the results of your file transfer.
-   By default, the testing script will store the results of your code to a
-   temporary location.  This option may be useful if you're not sure how or
-   why the received file does not match the sent file.
-
- * Make sure you try your solution under many different loss ratios and
-   latencies by changing the parameters in the `tester.py` script.
-
- * Keep your packets smaller than or equal to `homework5.MAX_PACKET` (1400
-   bytes).
-
- * Pay attention to the end of the connection. Ensure that both sides of the
-   connection finish without user assistance, even if packet losses occur,
-   while guaranteeing that the entire file is transferred. Look at the
-   FIN/FINACK/ACK sequence in TCP for ideas.
-
-
-### Grading
-
-You solution will be graded by using it to transfer five different files,
-each under different simulated test conditions.  For each test case, there is a
-minimum throughput requirement and a timeout for your program to exit.
-The timeout is set as 50% more than the corresponding required throughput.
-
-Each test case will be scored accordingly:
-
-| Case                                           | Points Earned  |
-| ---------------------------------------------- | -------------  |
-| File is not transmitted correctly              |             0  |
-| Transmission takes longer than the max time    |             0  |
-| Successful transmission, but low throughput    |             10 |
-| Successful transmission, fast throughput       |             20 |
-
-
-If your program exits normally before the timeout, but the content of the
-received file is invalid, then **zero points** are awarded.
-
-If your program doesn’t exit before the timeout, it will be terminated
-before completion, resulting in incorrect file content, and so **0 points**.
-
-If the program exits normally before the timeout and the received file’s content
-is valid *but* the throughput obtained is lower than the required minimum
-throughput then you receive **10 point**.
-
-If your program correctly transmits the file below the timeout, and with the
-required throughput, it will receive **20 points**.
-
-* Do not change arguments of the functions in `hw5.py`. You will be making changes to `hw5.py` only.
-
-
-
+This was built as coursework in CS 450 on transport-layer reliability — implementing congestion/flow-aware windowing, adaptive timeout estimation, and ordered reassembly over an unreliable channel, the same core problems TCP itself solves.
